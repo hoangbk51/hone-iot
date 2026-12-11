@@ -10,6 +10,7 @@ import { ManualPairingCodeCodec } from "@matter/main/types";
 const PORT = 3008;
 const STORAGE_DIR = path.resolve("./matter-storage");
 const CONFIG_FILE = path.resolve("./pump-config.json");
+const LOG_FILE = path.resolve("./pump-runtime.log");
 
 let config = {
     onSeconds: 40,       // Mặc định 40 giây bật
@@ -41,22 +42,49 @@ let cycleTimer = null;         // Reference của setTimeout để hủy động
 let logs = [];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const nowStr = () => new Date().toLocaleTimeString("vi-VN", { hour12: false });
+const nowStr = () => new Date().toLocaleString("vi-VN", { hour12: false });
 
 function addLog(msg) {
     const line = `[${nowStr()}] ${msg}`;
     console.log(line);
     logs.unshift(line);
     if (logs.length > 50) logs.pop();
+
+    // Ghi thêm ra file trên ổ cứng để sáng hôm sau kiểm tra nếu có sự cố ban đêm
+    try {
+        fs.appendFileSync(LOG_FILE, line + "\n");
+    } catch (_) {}
 }
 
-// ================= ĐIỀU KHIỂN MATTER =================
-async function getOnOffCluster() {
+// ================= BẮT LỖI TOÀN CỤC CHỐNG SẬP APP =================
+process.on("uncaughtException", (err) => {
+    addLog(`[CRITICAL] Lỗi hệ thống: ${err.message}`);
+});
+process.on("unhandledRejection", (reason) => {
+    addLog(`[CRITICAL] Lỗi bất đồng bộ: ${reason}`);
+});
+
+// Hàm bọc Timeout chống treo lệnh Matter mãi mãi
+function withTimeout(promise, ms, errorMsg = "Hết thời gian chờ (Timeout)") {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(errorMsg)), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// ================= ĐIỀU KHIỂN MATTER (ĐÃ GIA CỐ) =================
+async function getOnOffCluster(forceReconnect = false) {
     if (!targetNode) throw new Error("Chưa ghép nối ổ cắm Matter.");
-    if (!targetNode.isConnected) {
-        addLog("Đang kết nối lại tới ổ cắm qua LAN...");
-        await targetNode.connect();
+
+    if (forceReconnect || !targetNode.isConnected) {
+        addLog("Đang thiết lập lại kết nối tới ổ cắm qua LAN...");
+        try {
+            await withTimeout(targetNode.disconnect(), 3000);
+        } catch (_) {}
+        await withTimeout(targetNode.connect(), 8000, "Timeout khi kết nối lại Node");
     }
+
     for (const dev of targetNode.getDevices()) {
         const cluster = dev.getClusterClient(OnOff.Complete);
         if (cluster) return cluster;
@@ -66,20 +94,27 @@ async function getOnOffCluster() {
 
 async function setPlugState(turnOn) {
     const label = turnOn ? "BẬT (ON)" : "TẮT (OFF)";
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    for (let attempt = 1; attempt <= 4; attempt++) {
         try {
-            const onOff = await getOnOffCluster();
-            if (turnOn) await onOff.on();
-            else await onOff.off();
+            // Từ lần thử thứ 2 trở đi, ép ngắt kết nối cũ để phá vỡ "Zombie Socket"
+            const forceReconnect = attempt > 1;
+            const onOff = await getOnOffCluster(forceReconnect);
+
+            if (turnOn) {
+                await withTimeout(onOff.on(), 5000, "Timeout lệnh ON");
+            } else {
+                await withTimeout(onOff.off(), 5000, "Timeout lệnh OFF");
+            }
 
             currentRelayState = turnOn;
             addLog(`Thành công: ${label}`);
             return true;
         } catch (err) {
             addLog(`Lỗi lần ${attempt} khi ${label}: ${err.message}`);
-            await sleep(1500);
+            await sleep(2000);
         }
     }
+    addLog(`CẢNH BÁO NGHIÊM TRỌNG: Thất bại hoàn toàn khi ${label} sau 4 lần thử!`);
     return false;
 }
 
@@ -107,7 +142,6 @@ async function runCycleStep(turnOnNext) {
     }
 
     if (turnOnNext) {
-        // Bắt đầu pha BẬT
         const ok = await setPlugState(true);
         const onMs = Math.max(1, Number(config.onSeconds)) * 1000;
         currentPhase = "ON";
@@ -119,7 +153,6 @@ async function runCycleStep(turnOnNext) {
             runCycleStep(false);
         }, onMs);
     } else {
-        // Bắt đầu pha TẮT (gửi 2 lần cho chắc chắn ngắt bơm)
         await setPlugState(false);
         await sleep(800);
         await setPlugState(false);
@@ -168,7 +201,6 @@ async function initMatter() {
 const app = express();
 app.use(express.json());
 
-// API lấy trạng thái hiện tại
 app.get("/api/status", (req, res) => {
     const remainingSec = phaseEndTime > Date.now() ? Math.ceil((phaseEndTime - Date.now()) / 1000) : 0;
     res.json({
@@ -181,7 +213,6 @@ app.get("/api/status", (req, res) => {
     });
 });
 
-// API ghép nối thiết bị bằng mã 11 số
 app.post("/api/pair", async (req, res) => {
     try {
         if (isCommissioned) {
@@ -221,13 +252,11 @@ app.post("/api/pair", async (req, res) => {
     }
 });
 
-// API Bật / Tắt thủ công
 app.post("/api/manual", async (req, res) => {
     try {
         if (!isCommissioned) return res.status(400).json({ error: "Chưa ghép nối ổ cắm." });
         const turnOn = Boolean(req.body.on);
 
-        // Chuyển sang chế độ thủ công để không bị timer tự bật/tắt đè
         config.autoEnabled = false;
         saveConfig();
         stopScheduler();
@@ -242,7 +271,6 @@ app.post("/api/manual", async (req, res) => {
     }
 });
 
-// API Cập nhật tham số lịch & Bật/Tắt chế độ Auto (Áp dụng ngay lập tức)
 app.post("/api/config", async (req, res) => {
     try {
         const { onSeconds, offMinutes, offSeconds, autoEnabled } = req.body;
@@ -252,7 +280,7 @@ app.post("/api/config", async (req, res) => {
         if (autoEnabled !== undefined) config.autoEnabled = Boolean(autoEnabled);
 
         if (config.offMinutes === 0 && config.offSeconds === 0) {
-            config.offSeconds = 10; // Tránh đặt thời gian nghỉ = 0 gây kẹt vòng lặp
+            config.offSeconds = 10;
         }
 
         saveConfig();
@@ -263,13 +291,12 @@ app.post("/api/config", async (req, res) => {
         }
 
         if (config.autoEnabled) {
-            // Khởi động lại bộ đếm ngay với tham số mới (không restart tiến trình)
             runCycleStep(true);
         } else {
             stopScheduler();
             currentPhase = "MANUAL";
             phaseEndTime = 0;
-            await setPlugState(false); // Tắt bơm an toàn khi tắt Auto
+            await setPlugState(false);
         }
 
         res.json({ ok: true });
@@ -278,7 +305,6 @@ app.post("/api/config", async (req, res) => {
     }
 });
 
-// Giao diện HTML nhúng trực tiếp
 app.get("/", (req, res) => {
     res.send(`<!DOCTYPE html>
 <html lang="vi">
@@ -442,12 +468,12 @@ process.on("SIGINT", async () => {
     process.exit(0);
 });
 
-// Khởi chạy
-initMatter().then(() => {
-    app.listen(PORT, "0.0.0.0", () => {
-        console.log(`\n>>> Mở trình duyệt truy cập: http://localhost:${PORT} <<<\n`);
-    });
-}).catch((err) => {
-    console.error("Lỗi khởi chạy:", err);
-    process.exit(1);
+// Mở Web Server trước để luôn truy cập được giao diện http://localhost:3008
+app.listen(PORT, "0.0.0.0", () => {
+    console.log(`\n>>> Mở trình duyệt truy cập: http://localhost:${PORT} <<<\n`);
+});
+
+// Khởi chạy Matter Controller
+initMatter().catch((err) => {
+    addLog(`Lỗi khởi chạy Matter: ${err.message}`);
 });

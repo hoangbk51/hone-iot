@@ -1,6 +1,6 @@
 {
-  "onSeconds": 40,
-  "offMinutes": 10,
+  "onSeconds": 30,
+  "offMinutes": 20,
   "offSeconds": 0,
   "autoEnabled": true
 }
